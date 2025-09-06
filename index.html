@@ -1,0 +1,341 @@
+import React, { useEffect, useRef, useState } from "react";
+import { motion } from "framer-motion";
+
+/**
+ * ห้องทดลองคลื่นเสียงเชิงโต้ตอบ (ฉบับภาษาไทย)
+ * - ใช้ Web Audio API สร้างเสียงจริงและวาดกราฟด้วย Canvas
+ * - ปรับได้แบบเรียลไทม์: ความถี่ แอมพลิจูด เฟส
+ * - เลือกตัวกลาง (ส่งผลต่อ v และ λ)
+ * - เพิ่มแหล่งกำเนิดที่ 2 เพื่อสาธิตการแทรกสอด/บีต
+ *
+ * วิธีใช้: นำไฟล์นี้ไปไว้ในโปรเจ็กต์ React แล้วเรนเดอร์ <InteractiveWaveLabTH />
+ */
+
+const mediums: Record<string, number> = {
+  "อากาศ": 343,      // m/s ที่ ~20°C
+  "น้ำ": 1482,
+  "เหล็ก": 5960,
+};
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+
+export default function InteractiveWaveLabTH() {
+  // ------ สถานะ UI ------
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [medium, setMedium] = useState<keyof typeof mediums>("อากาศ");
+  const [speed, setSpeed] = useState(mediums["อากาศ"]);
+
+  const [f1, setF1] = useState(440); // Hz
+  const [a1, setA1] = useState(0.5); // 0..1
+  const [phi1, setPhi1] = useState(0); // องศา
+
+  const [useSecond, setUseSecond] = useState(false);
+  const [f2, setF2] = useState(444);
+  const [a2, setA2] = useState(0.5);
+  const [phi2, setPhi2] = useState(0);
+
+  // ------ กราฟเสียง ------
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const osc1Ref = useRef<OscillatorNode | null>(null);
+  const gain1Ref = useRef<GainNode | null>(null);
+  const osc2Ref = useRef<OscillatorNode | null>(null);
+  const gain2Ref = useRef<GainNode | null>(null);
+  const masterGainRef = useRef<GainNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+
+  // ------ Canvas ------
+  const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sumCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const specCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // อัปเดต v เมื่อเปลี่ยนตัวกลาง
+  useEffect(() => {
+    setSpeed(mediums[medium]);
+  }, [medium]);
+
+  // สร้าง/อัปเดตกราฟเสียง
+  const ensureAudio = async () => {
+    if (!audioCtxRef.current) {
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      audioCtxRef.current = ctx;
+
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = 0; // เริ่มแบบปิดเสียงไว้ก่อน
+      masterGainRef.current = masterGain;
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyserRef.current = analyser;
+
+      masterGain.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      // แหล่งกำเนิด 1
+      const osc1 = ctx.createOscillator();
+      osc1.type = "sine";
+      const g1 = ctx.createGain();
+      g1.gain.value = a1;
+      osc1.connect(g1).connect(masterGain);
+      osc1.start();
+      osc1Ref.current = osc1;
+      gain1Ref.current = g1;
+
+      // แหล่งกำเนิด 2
+      const osc2 = ctx.createOscillator();
+      osc2.type = "sine";
+      const g2 = ctx.createGain();
+      g2.gain.value = useSecond ? a2 : 0; // ปิดเสียงถ้าไม่ได้ใช้
+      osc2.connect(g2).connect(masterGain);
+      osc2.start();
+      osc2Ref.current = osc2;
+      gain2Ref.current = g2;
+    }
+
+    // อัปเดตพารามิเตอร์
+    const ctx = audioCtxRef.current!;
+    const t = ctx.currentTime;
+
+    if (osc1Ref.current) osc1Ref.current.frequency.setTargetAtTime(clamp(f1, 20, 4000), t, 0.01);
+    if (gain1Ref.current) gain1Ref.current.gain.setTargetAtTime(clamp(a1, 0, 1), t, 0.01);
+    if (osc2Ref.current) osc2Ref.current.frequency.setTargetAtTime(clamp(f2, 20, 4000), t, 0.01);
+    if (gain2Ref.current) gain2Ref.current.gain.setTargetAtTime(useSecond ? clamp(a2, 0, 1) : 0, t, 0.01);
+    if (masterGainRef.current) masterGainRef.current.gain.setTargetAtTime(isPlaying ? 0.9 : 0.0, t, 0.02);
+  };
+
+  // เล่น/หยุด
+  const togglePlay = async () => {
+    await ensureAudio();
+    const ctx = audioCtxRef.current!;
+    if (ctx.state === "suspended") await ctx.resume();
+    setIsPlaying((p) => !p);
+  };
+
+  // วาดภาพ
+  useEffect(() => {
+    const draw = () => {
+      rafRef.current = requestAnimationFrame(draw);
+
+      const waveCanvas = waveCanvasRef.current!;
+      const sumCanvas = sumCanvasRef.current!;
+      const specCanvas = specCanvasRef.current!;
+      if (!waveCanvas || !sumCanvas || !specCanvas) return;
+
+      const w = (waveCanvas.width = waveCanvas.clientWidth * devicePixelRatio);
+      const h = (waveCanvas.height = waveCanvas.clientHeight * devicePixelRatio);
+      sumCanvas.width = sumCanvas.clientWidth * devicePixelRatio;
+      sumCanvas.height = sumCanvas.clientHeight * devicePixelRatio;
+      specCanvas.width = specCanvas.clientWidth * devicePixelRatio;
+      specCanvas.height = specCanvas.clientHeight * devicePixelRatio;
+
+      const t = (audioCtxRef.current?.currentTime ?? performance.now() / 1000);
+
+      const plotSine = (
+        ctx2: CanvasRenderingContext2D,
+        f: number,
+        a: number,
+        phiDeg: number,
+        color: string
+      ) => {
+        ctx2.beginPath();
+        const phi = (phiDeg * Math.PI) / 180;
+        for (let x = 0; x < w; x++) {
+          const time = (x / w) * 2; // โชว์ช่วงเวลา ~2 วินาที
+          const y = h / 2 - Math.sin(2 * Math.PI * f * (time + t) + phi) * (h / 2 - h * 0.15) * a;
+          if (x === 0) ctx2.moveTo(x, y);
+          else ctx2.lineTo(x, y);
+        }
+        ctx2.strokeStyle = color;
+        ctx2.lineWidth = 2 * devicePixelRatio;
+        ctx2.stroke();
+      };
+
+      // คลื่นของแหล่งกำเนิด
+      const g1 = waveCanvas.getContext("2d")!;
+      g1.clearRect(0, 0, w, h);
+      plotSine(g1, f1, a1, phi1, "#2563eb"); // น้ำเงิน: แหล่ง 1
+      if (useSecond) plotSine(g1, f2, a2, phi2, "#16a34a"); // เขียว: แหล่ง 2
+
+      // ผลรวม/การแทรกสอด
+      const g2 = sumCanvas.getContext("2d")!;
+      g2.clearRect(0, 0, sumCanvas.width, sumCanvas.height);
+      g2.beginPath();
+      for (let x = 0; x < sumCanvas.width; x++) {
+        const time = (x / sumCanvas.width) * 2;
+        const y1 = Math.sin(2 * Math.PI * f1 * (time + t) + (phi1 * Math.PI) / 180) * a1;
+        const y2 = useSecond ? Math.sin(2 * Math.PI * f2 * (time + t) + (phi2 * Math.PI) / 180) * a2 : 0;
+        const y = y1 + y2;
+        const ypix = sumCanvas.height / 2 - y * (sumCanvas.height / 2 - sumCanvas.height * 0.15);
+        if (x === 0) g2.moveTo(x, ypix);
+        else g2.lineTo(x, ypix);
+      }
+      g2.strokeStyle = "#0ea5e9";
+      g2.lineWidth = 2 * devicePixelRatio;
+      g2.stroke();
+
+      // สเปกตรัมความถี่
+      const analyser = analyserRef.current;
+      if (analyser) {
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteFrequencyData(buf);
+        const g3 = specCanvas.getContext("2d")!;
+        g3.clearRect(0, 0, specCanvas.width, specCanvas.height);
+        const barW = (specCanvas.width / buf.length) * 1.8;
+        for (let i = 0; i < buf.length; i++) {
+          const v = buf[i];
+          const y = (v / 255) * specCanvas.height;
+          g3.fillStyle = "#1d4ed8";
+          g3.fillRect(i * barW, specCanvas.height - y, barW * 0.9, y);
+        }
+      }
+    };
+
+    rafRef.current = requestAnimationFrame(draw);
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [f1, a1, phi1, f2, a2, phi2, useSecond]);
+
+  // ซิงค์เสียงกับ UI
+  useEffect(() => { ensureAudio(); }, [isPlaying, f1, a1, f2, a2, useSecond]);
+
+  const wavelength1 = speed / f1;
+  const wavelength2 = speed / f2;
+
+  // ค่ามาตรฐาน (Presets)
+  const applyPreset = (key: string) => {
+    if (key === "A4") { setF1(440); setA1(0.6); setUseSecond(false); }
+    if (key === "โดต่ำ") { setF1(262); setA1(0.7); setUseSecond(false); }
+    if (key === "บีต") { setF1(440); setF2(444); setA1(0.6); setA2(0.6); setUseSecond(true); }
+    if (key === "ใต้น้ำ") { setMedium("น้ำ"); setF1(440); setA1(0.6); setUseSecond(false); }
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white text-slate-900">
+      <header className="max-w-6xl mx-auto px-4 py-8">
+        <motion.h1 initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }} className="text-3xl md:text-4xl font-bold tracking-tight">
+          ห้องทดลองคลื่นเสียงเชิงโต้ตอบ
+        </motion.h1>
+        <p className="mt-2 text-slate-600">สำรวจความถี่ แอมพลิจูด เฟส ความยาวคลื่น และการแทรกสอด เหมาะสำหรับการสาธิตและกิจกรรมสืบเสาะของนักเรียน</p>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 grid md:grid-cols-5 gap-6 pb-16">
+        {/* ส่วนควบคุม */}
+        <section className="md:col-span-2">
+          <div className="rounded-2xl shadow-sm border border-slate-200 bg-white p-4 md:p-6">
+            <div className="flex items-center gap-3">
+              <button onClick={togglePlay} className={`px-4 py-2 rounded-xl text-white font-semibold shadow-sm ${isPlaying ? "bg-rose-600" : "bg-indigo-600"}`}>
+                {isPlaying ? "หยุด" : "เล่น"}
+              </button>
+              <div className="flex gap-2">
+                {["A4", "โดต่ำ", "บีต", "ใต้น้ำ"].map((p) => (
+                  <button key={p} onClick={() => applyPreset(p)} className="px-3 py-1.5 rounded-full text-xs font-medium bg-slate-100 hover:bg-slate-200">
+                    {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <hr className="my-4" />
+
+            <h3 className="font-semibold text-slate-800 mb-1">ตัวกลาง</h3>
+            <div className="flex gap-2 flex-wrap">
+              {Object.entries(mediums).map(([name]) => (
+                <button key={name} onClick={() => setMedium(name as keyof typeof mediums)} className={`px-3 py-1.5 rounded-full text-sm ${medium===name?"bg-indigo-600 text-white":"bg-slate-100"}`}>
+                  {name}
+                </button>
+              ))}
+            </div>
+            <div className="text-sm text-slate-600 mt-2">ความเร็วเสียง <span className="font-semibold text-slate-800">v = {speed.toLocaleString()} ม./วินาที</span></div>
+
+            <hr className="my-4" />
+
+            <h3 className="font-semibold text-slate-800">แหล่งกำเนิดที่ 1</h3>
+            <Slider label="ความถี่ (Hz)" value={f1} min={20} max={2000} step={1} onChange={setF1} />
+            <Slider label="แอมพลิจูด" value={a1} min={0} max={1} step={0.01} onChange={setA1} />
+            <Slider label="เฟส (°)" value={phi1} min={0} max={360} step={1} onChange={setPhi1} />
+            <p className="text-sm text-slate-600 mt-1">ความยาวคลื่น λ = <span className="font-semibold text-slate-800">{wavelength1.toFixed(3)} ม.</span></p>
+
+            <hr className="my-4" />
+
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold text-slate-800">แหล่งกำเนิดที่ 2</h3>
+              <label className="inline-flex items-center gap-2 text-sm">
+                <input type="checkbox" className="h-4 w-4" checked={useSecond} onChange={(e)=>setUseSecond(e.target.checked)} /> เปิดใช้
+              </label>
+            </div>
+            <div className={`${useSecond?"opacity-100":"opacity-50"}`}>
+              <Slider label="ความถี่ (Hz)" value={f2} min={20} max={2000} step={1} onChange={setF2} disabled={!useSecond} />
+              <Slider label="แอมพลิจูด" value={a2} min={0} max={1} step={0.01} onChange={setA2} disabled={!useSecond} />
+              <Slider label="เฟส (°)" value={phi2} min={0} max={360} step={1} onChange={setPhi2} disabled={!useSecond} />
+              <p className="text-sm text-slate-600 mt-1">ความยาวคลื่น λ₂ = <span className="font-semibold text-slate-800">{wavelength2.toFixed(3)} ม.</span></p>
+            </div>
+
+            <hr className="my-4" />
+            <TipsTH />
+          </div>
+        </section>
+
+        {/* ส่วนแสดงผล */}
+        <section className="md:col-span-3 grid gap-6">
+          <VizCard title="คลื่นของแหล่งกำเนิด (น้ำเงิน: #1, เขียว: #2)">
+            <canvas ref={waveCanvasRef} className="w-full h-44 md:h-56" />
+          </VizCard>
+          <VizCard title="ผลรวม / การแทรกสอด (sum)">
+            <canvas ref={sumCanvasRef} className="w-full h-44 md:h-56" />
+          </VizCard>
+          <VizCard title="สเปกตรัมความถี่ (Frequency Domain)">
+            <canvas ref={specCanvasRef} className="w-full h-40" />
+          </VizCard>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 md:p-6 text-sm text-slate-700 leading-relaxed">
+            <h3 className="font-semibold text-slate-900 mb-2">คำถามชวนคิดสำหรับนักเรียน</h3>
+            <ul className="list-disc pl-5 space-y-1">
+              <li>ถ้าเพิ่มความถี่เป็น 2 เท่า ความยาวคลื่นในตัวกลางเดียวกันจะเปลี่ยนอย่างไร?</li>
+              <li>สร้าง "บีต": ตั้งแหล่ง 1 = 440 Hz และแหล่ง 2 ≈ 442–446 Hz ฟังและดูว่าลักษณะซองคลื่น (envelope) เป็นอย่างไร</li>
+              <li>สลับตัวกลางจากอากาศเป็นน้ำ ขณะความถี่คงเดิม λ เปลี่ยนอย่างไร? อธิบายด้วยสมการ λ = v/f</li>
+              <li>ตั้งแอมพลิจูดเท่ากัน แล้วปรับเฟสของแหล่งที่ 2 เมื่อใดได้เกือบเงียบ? เพราะอะไร?</li>
+            </ul>
+          </div>
+        </section>
+      </main>
+
+      <footer className="text-center text-xs text-slate-500 pb-8">พัฒนาโดย Web Audio + Canvas แนะนำให้ใช้หูฟังและปรับเสียงเบาในห้องเรียน</footer>
+    </div>
+  );
+}
+
+function VizCard({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4 }} className="rounded-2xl border border-slate-200 bg-white shadow-sm">
+      <div className="p-3 md:p-4 border-b border-slate-100"><h3 className="font-semibold text-slate-800">{title}</h3></div>
+      <div className="p-3 md:p-4">{children}</div>
+    </motion.div>
+  );
+}
+
+function Slider({ label, value, onChange, min=0, max=1, step=0.01, disabled=false }: { label: string; value: number; onChange: (v:number)=>void; min?: number; max?: number; step?: number; disabled?: boolean; }) {
+  return (
+    <div className={`my-3 ${disabled?"pointer-events-none opacity-60":""}`}>
+      <div className="flex items-center justify-between">
+        <label className="text-sm font-medium text-slate-700">{label}</label>
+        <span className="text-sm tabular-nums text-slate-800">{typeof value === "number" ? value.toFixed(step<1?2:0) : value}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(parseFloat(e.target.value))} className="w-full mt-1 appearance-none h-2 rounded-full bg-slate-200 accent-indigo-600" />
+    </div>
+  );
+}
+
+function TipsTH() {
+  return (
+    <details className="rounded-xl bg-slate-50 p-3 open:shadow-inner">
+      <summary className="cursor-pointer select-none font-semibold text-slate-800">เกร็ดสำหรับครู & โน้ตฟิสิกส์</summary>
+      <ul className="mt-2 text-sm text-slate-700 list-disc pl-5 space-y-1">
+        <li><span className="font-semibold">เสียงสูง/ต่ำ ↔ ความถี่:</span> ความถี่สูง → เสียงสูง</li>
+        <li><span className="font-semibold">ความดัง ↔ แอมพลิจูด:</span> โปรแกรมจำกัดความดังรวมเพื่อความปลอดภัย แนะนำใช้หูฟังและปรับระดับเสียงให้เหมาะสม</li>
+        <li><span className="font-semibold">ความยาวคลื่น:</span> λ = v / f ตัวกลางมีผลต่อ v ไม่ใช่ f (ถ้าแหล่งกำเนิดคงที่)</li>
+        <li><span className="font-semibold">การแทรกสอด:</span> ถ้าความถี่เท่ากันและเฟสต่างกัน 180° จะหักล้างกันเกือบหมด; ความถี่ใกล้กันจะเกิด "บีต"</li>
+      </ul>
+    </details>
+  );
+}
